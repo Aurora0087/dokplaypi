@@ -115,7 +115,7 @@ systemctl enable --now dokplaypi >/dev/null
 
 say "Waiting for the dashboard"
 for _ in $(seq 1 30); do
-  curl -fsS -o /dev/null "http://$LAN_IP:$PORT/api/session" && break
+  curl -fs -o /dev/null "http://$LAN_IP:$PORT/api/session" && break
   sleep 1
 done
 curl -fsS -o /dev/null "http://$LAN_IP:$PORT/api/session" \
