@@ -1,3 +1,4 @@
+mod acme;
 mod api;
 mod auth;
 mod engine;
@@ -6,6 +7,7 @@ mod stats;
 mod store;
 mod tasks;
 mod terminal;
+mod tls;
 
 use axum::{
     Json, Router,
@@ -43,6 +45,7 @@ pub struct Settings {
     reserved_ports: Vec<u16>,
     terminals: Arc<Semaphore>,
     running_tasks: tasks::Running,
+    tls: Option<Arc<tls::Authority>>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -70,6 +73,11 @@ async fn protect(
             allowed_hosts
                 .iter()
                 .any(|host| authority.host().eq_ignore_ascii_case(host))
+                || EXTRA_HOSTS.read().is_ok_and(|extra| {
+                    extra
+                        .iter()
+                        .any(|h| authority.host().eq_ignore_ascii_case(h))
+                })
         })
     {
         return fail(StatusCode::FORBIDDEN, "unrecognized dashboard host").into_response();
@@ -101,7 +109,9 @@ fn router(state: DashboardState, web: &PathBuf, hosts: Vec<String>) -> Router {
         .route("/projects", post(api::create_project))
         .route(
             "/projects/{name}",
-            get(api::project).put(api::update_project).delete(api::delete_project),
+            get(api::project)
+                .put(api::update_project)
+                .delete(api::delete_project),
         )
         .route("/services", post(api::create_service))
         .route(
@@ -115,6 +125,12 @@ fn router(state: DashboardState, web: &PathBuf, hosts: Vec<String>) -> Router {
             get(api::inspect).post(api::operate),
         )
         .route("/cleanup", post(api::cleanup))
+        .route("/https", get(api::https).put(api::save_https))
+        .route(
+            "/certificates",
+            get(api::certificates).post(api::add_certificate),
+        )
+        .route("/certificates/{id}", delete(api::delete_certificate))
         .route("/containers", get(api::containers))
         .route("/docker-usage", get(api::docker_usage))
         .route(
@@ -137,6 +153,7 @@ fn router(state: DashboardState, web: &PathBuf, hosts: Vec<String>) -> Router {
         ))
         .route("/session", get(auth::status).post(auth::sign_in))
         .route("/branding", get(api::branding))
+        .route("/ca.crt", get(ca_certificate))
         .route("/logout", post(auth::sign_out))
         .fallback(unknown_api)
         .layer(DefaultBodyLimit::max(400 * 1024));
@@ -153,6 +170,7 @@ struct Options {
     listen: SocketAddr,
     lan: Option<SocketAddr>,
     proxy: Option<SocketAddr>,
+    https: Option<SocketAddr>,
     web: PathBuf,
     site: Option<String>,
     media: Option<String>,
@@ -164,6 +182,7 @@ impl Options {
             listen: "127.0.0.1:8787".parse()?,
             lan: None,
             proxy: None,
+            https: None,
             web: env::current_exe()?.with_file_name("web"),
             data: env::current_exe()?.with_file_name("data"),
             site: None,
@@ -177,7 +196,7 @@ impl Options {
         while let Some(option) = args.next() {
             if option == "--help" || option == "-h" {
                 println!(
-                    "dokplaypi reset-password [--data DIR]\ndokplaypi [--listen 127.0.0.1:8787] [--lan PRIVATE_IP:8787] [--proxy PRIVATE_IP:80] [--web DIR] [--data DIR] [--site DIR] [--media DIR]"
+                    "dokplaypi reset-password [--data DIR]\ndokplaypi [--listen 127.0.0.1:8787] [--lan PRIVATE_IP:8787] [--proxy PRIVATE_IP:80] [--https PRIVATE_IP:443] [--web DIR] [--data DIR] [--site DIR] [--media DIR]"
                 );
                 std::process::exit(0);
             }
@@ -188,6 +207,7 @@ impl Options {
                 "--listen" | "-listen" => options.listen = value.parse()?,
                 "--lan" => options.lan = Some(value.parse()?),
                 "--proxy" => options.proxy = Some(value.parse()?),
+                "--https" => options.https = Some(value.parse()?),
                 "--web" | "-web" => options.web = value.into(),
                 "--data" => options.data = value.into(),
                 "--site" | "-site" | "--media" => {
@@ -247,6 +267,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         mutations: Arc::new(Mutex::new(())),
         terminals: Arc::new(Semaphore::new(3)),
         running_tasks: Default::default(),
+        tls: match options.proxy {
+            Some(_) => {
+                let authority = tls::Authority::open(&options.data)?;
+                authority.load_saved();
+                Some(Arc::new(authority))
+            }
+            None => None,
+        },
         auth,
         store: Mutex::new(store::Store::open(options.data, options.lan.is_some())?),
         reserved_ports: [Some(options.listen), options.lan]
@@ -257,6 +285,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
     tokio::spawn(api::daily_cleanup(Arc::clone(&settings)));
     tokio::spawn(tasks::scheduler(Arc::clone(&settings)));
+    tokio::spawn(acme::renew_loop(Arc::clone(&settings)));
+    api::refresh_hosts(&settings).await;
     tokio::spawn(auth::watch_account(Arc::clone(&settings)));
     let local = TcpListener::bind(options.listen).await?;
     let local_dashboard = router(
@@ -275,6 +305,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let listener = TcpListener::bind(proxy).await?;
             eprintln!("Dokplaypi app names at http://*{}", proxy::suffix());
             tokio::spawn(proxy::serve(listener, Arc::clone(&settings), address));
+            if let Some(authority) = &settings.tls {
+                let secure =
+                    TcpListener::bind(options.https.unwrap_or((proxy.ip(), 443).into())).await?;
+                eprintln!("Dokplaypi HTTPS at https://*{}", proxy::suffix());
+                tokio::spawn(proxy::serve_tls(
+                    secure,
+                    Arc::clone(&settings),
+                    address,
+                    tls::acceptor(Arc::clone(authority)),
+                ));
+            }
             tokio::spawn(proxy::publish(Arc::clone(&settings), proxy.ip()));
         }
         let lan_dashboard = router(
@@ -327,9 +368,31 @@ async fn cache_headers(request: Request, next: Next) -> Response {
         } else {
             "no-cache"
         };
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, header::HeaderValue::from_static(value));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static(value),
+        );
     }
     response
 }
+
+/// The local CA certificate, public so phones can install it before signing in.
+async fn ca_certificate(State(state): State<DashboardState>) -> Response {
+    match &state.settings.tls {
+        Some(authority) => (
+            [
+                (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"dokplaypi-ca.crt\"",
+                ),
+            ],
+            authority.pem(),
+        )
+            .into_response(),
+        None => fail(StatusCode::NOT_FOUND, "HTTPS is off; start with --proxy").into_response(),
+    }
+}
+
+/// Dashboard names set at runtime (the server domain).
+pub static EXTRA_HOSTS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());

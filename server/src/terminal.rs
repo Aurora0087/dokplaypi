@@ -33,7 +33,11 @@ pub async fn open(
 ) -> Result<Response, ApiError> {
     // WebSockets skip CORS, so another site's page must be turned away here.
     let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let origin = text(header::ORIGIN).and_then(|origin| origin.strip_prefix("http://"));
+    let origin = text(header::ORIGIN).and_then(|origin| {
+        origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+    });
     if origin.is_none() || origin != text(header::HOST) {
         return Err(fail(StatusCode::FORBIDDEN, "unrecognized terminal origin"));
     }

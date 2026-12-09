@@ -33,6 +33,8 @@ pub enum Build {
     Image,
     Dockerfile,
     Static,
+    Nixpacks,
+    Railpack,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -129,6 +131,30 @@ pub struct State {
     /// Variables every service in the project receives unless it sets its own.
     #[serde(default)]
     pub project_env: BTreeMap<String, Vec<EnvVar>>,
+    #[serde(default)]
+    pub server_domain: ServerDomain,
+    /// Uploaded certificates; PEM files live in data/tls/custom.
+    #[serde(default)]
+    pub certificates: BTreeMap<String, CertificateInfo>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDomain {
+    /// Public name for the dashboard, such as app.example.com. Empty = none.
+    pub domain: String,
+    pub email: String,
+    pub https: bool,
+    /// "letsencrypt", "custom" (uploaded certificates) or "local" (Pi CA).
+    pub provider: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CertificateInfo {
+    pub id: String,
+    pub name: String,
+    pub created: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

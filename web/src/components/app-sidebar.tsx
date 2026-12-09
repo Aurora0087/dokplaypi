@@ -6,6 +6,7 @@ import {
   RiLineChartLine,
   RiLogoutBoxRLine,
   RiServerLine,
+  RiShieldCheckLine,
   RiShip2Line,
   RiSmartphoneLine,
   RiTimerLine,
@@ -33,6 +34,7 @@ export const pages = [
   "schedules",
   "profile",
   "sessions",
+  "certificates",
   "settings",
 ] as const
 export type Page = (typeof pages)[number]
@@ -54,6 +56,11 @@ const groups = [
       { page: "profile", title: "Profile", Icon: RiUserLine },
       { page: "sessions", title: "Sessions", Icon: RiSmartphoneLine },
       { page: "settings", title: "Server", Icon: RiServerLine },
+      {
+        page: "certificates",
+        title: "Certificates",
+        Icon: RiShieldCheckLine,
+      },
     ],
   },
 ] as const

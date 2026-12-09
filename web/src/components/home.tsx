@@ -31,7 +31,7 @@ function Stat({
   note: string
 }) {
   return (
-    <div className="rounded-xl border bg-card p-4">
+    <div className="home-stat rounded-xl border bg-card p-5">
       <p className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
         {label}
       </p>
@@ -62,9 +62,9 @@ export function Home({ data, email }: { data: Dashboard; email: string }) {
   const byId = new Map(services.map((s) => [s.id, s]))
 
   return (
-    <div className="grid gap-5">
+    <div className="grid gap-6">
       <div className="flex items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">
+        <h1 className="text-3xl font-semibold tracking-tight">
           Welcome back, {greeting}
         </h1>
         <Button variant="outline" onClick={() => go("projects")}>
@@ -84,7 +84,7 @@ export function Home({ data, email }: { data: Dashboard; email: string }) {
           note={`${services.length - databases} apps · ${databases} db`}
         />
         <Stat label="Deploys / 7d" value={deploys} note="latest 10 recorded" />
-        <div className="rounded-xl border bg-card p-4">
+        <div className="home-stat rounded-xl border bg-card p-5">
           <p className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
             Status
           </p>
@@ -108,13 +108,13 @@ export function Home({ data, email }: { data: Dashboard; email: string }) {
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-xl border bg-card">
-        <div className="flex items-center justify-between border-b px-4 py-3">
+      <div className="home-activity overflow-hidden rounded-xl border bg-card">
+        <div className="flex items-center justify-between border-b px-5 py-4">
           <h2 className="flex items-center gap-2 text-sm font-medium">
             <RiRocket2Line className="size-4" /> Recent deployments
           </h2>
           <button
-            className="text-xs text-muted-foreground hover:text-foreground"
+            className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
             onClick={() => go("projects")}
           >
             view all <RiArrowRightLine className="size-3.5" />
@@ -131,7 +131,7 @@ export function Home({ data, email }: { data: Dashboard; email: string }) {
               return (
                 <li key={`${d.service}-${d.started}`}>
                   <button
-                    className="group flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-muted/40"
+                    className="group flex w-full items-center gap-3 px-5 py-4 text-left hover:bg-muted/40"
                     onClick={() => openService(d.service, "logs")}
                   >
                     <span

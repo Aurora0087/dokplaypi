@@ -13,7 +13,7 @@ build: web
 	cp -R web/dist build/local/web
 
 pi: web
-	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --manifest-path server/Cargo.toml --release --locked --target $(PI_TARGET)
+	CC_aarch64_unknown_linux_musl=clang CFLAGS_aarch64_unknown_linux_musl=--target=aarch64-linux-musl CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --manifest-path server/Cargo.toml --release --locked --target $(PI_TARGET)
 	install -Dm755 server/target/$(PI_TARGET)/release/dokplaypi build/pi/dokplaypi
 	rm -rf build/pi/web
 	cp -R web/dist build/pi/web

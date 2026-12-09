@@ -272,3 +272,56 @@
       0 1px 2px rgb(0 0 0 / 0.3);
   }
 }
+
+/* Shared workspace surfaces give the dashboard a consistent visual hierarchy. */
+@layer components {
+  .workspace {
+    background: color-mix(in oklab, var(--background) 96%, var(--brand));
+  }
+
+  .workspace [data-slot="card"] {
+    border: 1px solid color-mix(in oklab, var(--border) 88%, var(--brand));
+    border-radius: 0.875rem;
+    box-shadow: 0 1px 3px oklch(0 0 0 / 0.06);
+  }
+
+  .workspace [data-slot="card-title"] {
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .workspace [data-slot="card-description"] {
+    line-height: 1.5;
+  }
+
+  .home-stat {
+    position: relative;
+    overflow: hidden;
+    border-color: color-mix(in oklab, var(--border) 80%, var(--brand));
+    background: linear-gradient(
+      145deg,
+      color-mix(in oklab, var(--card) 95%, var(--brand)),
+      var(--card) 72%
+    );
+  }
+
+  .home-stat::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 2.5rem;
+    height: 2px;
+    background: var(--brand);
+  }
+
+  .home-activity {
+    border-color: color-mix(in oklab, var(--border) 88%, var(--brand));
+    box-shadow: 0 1px 3px oklch(0 0 0 / 0.06);
+  }
+
+  [data-slot="sheet-content"],
+  [data-slot="dialog-content"],
+  [data-slot="select-content"] {
+    overscroll-behavior: contain;
+  }
+}

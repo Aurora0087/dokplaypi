@@ -139,17 +139,20 @@ pub async fn dashboard(State(state): State<DashboardState>) -> Json<Value> {
     let recent: Vec<_> = recent
         .into_iter()
         .take(10)
-        .map(|(id, entry)| json!({
-            "service": id,
-            "started": entry.started,
-            "finished": entry.finished,
-            "status": entry.status,
-        }))
+        .map(|(id, entry)| {
+            json!({
+                "service": id,
+                "started": entry.started,
+                "finished": entry.finished,
+                "status": entry.status,
+            })
+        })
         .collect();
-            Json(json!({
+    Json(json!({
         "host": stats::read(),
         "lanHost": lan_ip,
         "recentDeployments": recent,
+        "https": state.settings.tls.is_some(),
         "domainSuffix": state.settings.host.names.then(crate::proxy::suffix),
         "engineError": engine_error,
         "memoryLimits": limits.unwrap_or(false),
@@ -188,7 +191,12 @@ pub async fn project(State(state): State<DashboardState>, Path(name): Path<Strin
     if !store.state.projects.contains(&name) {
         return Err(fail(StatusCode::NOT_FOUND, "project not found"));
     }
-    let env = store.state.project_env.get(&name).cloned().unwrap_or_default();
+    let env = store
+        .state
+        .project_env
+        .get(&name)
+        .cloned()
+        .unwrap_or_default();
     Ok(Json(json!({ "name": name, "env": env })))
 }
 
@@ -228,7 +236,8 @@ pub async fn update_project(
     {
         return Err(conflict("a project with this name already exists"));
     }
-    let env_changed = store.state.project_env.get(&current).map_or(&[][..], |v| v) != env.as_slice();
+    let env_changed =
+        store.state.project_env.get(&current).map_or(&[][..], |v| v) != env.as_slice();
     let renamed = name != current;
     store
         .update(|saved| {
@@ -322,14 +331,14 @@ fn validate(state: &DashboardState, saved: &Saved, service: &Service) -> Result<
         return Err(bad("choose an existing project"));
     }
     if !service.domain.is_empty() {
-        let label = service.domain.strip_suffix(".local").unwrap_or_default();
-        let valid = (1..=63).contains(&label.len())
-            && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-');
-        if !valid {
+        if !valid_hostname(&service.domain) {
             return Err(bad(
-                "domains look like name.local: one word of lowercase letters, digits and dashes",
+                "use a domain like files.local or app.example.com (lowercase letters, digits, dashes and dots)",
+            ));
+        }
+        if service.domain.ends_with(".local") && service.domain.matches('.').count() > 1 {
+            return Err(bad(
+                ".local names must be one word before .local, like files.local; many devices cannot resolve app.pi.local",
             ));
         }
         let host = format!("{}.local", crate::stats::hostname().to_ascii_lowercase());
@@ -362,8 +371,12 @@ fn validate(state: &DashboardState, saved: &Saved, service: &Service) -> Result<
             "use a public https repository URL ending in .git, optionally followed by #branch or #branch:folder",
         ));
     }
-    if service.build == Build::Static && repository.is_empty() {
-        return Err(bad("static sites need a Git repository"));
+    if matches!(
+        service.build,
+        Build::Static | Build::Nixpacks | Build::Railpack
+    ) && repository.is_empty()
+    {
+        return Err(bad("this build type needs a Git repository"));
     }
     if service.build == Build::Dockerfile
         && repository.is_empty()
@@ -423,7 +436,9 @@ fn validate(state: &DashboardState, saved: &Saved, service: &Service) -> Result<
         return Err(bad("the Pi needs a configured LAN address"));
     }
     if service.command.len() > 1000 || service.command.contains(['\n', '\r', '\0']) {
-        return Err(bad("the run command must be one line of up to 1000 characters"));
+        return Err(bad(
+            "the run command must be one line of up to 1000 characters",
+        ));
     }
     engine::split_command(&service.command).map_err(bad)?;
     check_env(&service.env)?;
@@ -601,7 +616,11 @@ pub async fn update_service(
     }
     next.repository = next.repository.trim().to_owned();
     next.command = next.command.trim().to_owned();
-    next.domain = next.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    next.domain = next
+        .domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     next.tags = next
         .tags
         .iter()
@@ -664,7 +683,15 @@ async fn start_deployment(state: DashboardState, id: String, body: Bytes) -> Rep
     let guard = exclusive(&state)?;
     let mut service = service(&state, &id).await?;
     // Project variables first; the service's own value wins for the same key.
-    if let Some(shared) = state.settings.store.lock().await.state.project_env.get(&service.project) {
+    if let Some(shared) = state
+        .settings
+        .store
+        .lock()
+        .await
+        .state
+        .project_env
+        .get(&service.project)
+    {
         let own = std::mem::take(&mut service.env);
         let mut merged: Vec<_> = shared
             .iter()
@@ -936,4 +963,209 @@ pub async fn save_branding(
 
 pub async fn docker_usage() -> Reply {
     Ok(Json(json!(engine::usage().await.map_err(docker_failed)?)))
+}
+
+/// A DNS name of lowercase labels, at least two labels long.
+pub fn valid_hostname(name: &str) -> bool {
+    name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        && !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Lets the dashboard answer on the server domain.
+pub async fn refresh_hosts(settings: &crate::Settings) {
+    let domain = settings
+        .store
+        .lock()
+        .await
+        .state
+        .server_domain
+        .domain
+        .clone();
+    if let Ok(mut hosts) = crate::EXTRA_HOSTS.write() {
+        *hosts = if domain.is_empty() {
+            Vec::new()
+        } else {
+            vec![domain]
+        };
+    }
+}
+
+pub async fn https(State(state): State<DashboardState>) -> Reply {
+    let server = state
+        .settings
+        .store
+        .lock()
+        .await
+        .state
+        .server_domain
+        .clone();
+    let status = state
+        .settings
+        .tls
+        .as_ref()
+        .and_then(|authority| authority.status.lock().ok().map(|s| s.clone()))
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "domain": server.domain,
+        "email": server.email,
+        "https": server.https,
+        "provider": if server.provider.is_empty() { "letsencrypt" } else { server.provider.as_str() },
+        "available": state.settings.tls.is_some(),
+        "status": status,
+    })))
+}
+
+pub async fn save_https(
+    State(state): State<DashboardState>,
+    Json(mut body): Json<crate::store::ServerDomain>,
+) -> Reply {
+    body.domain = body
+        .domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    body.email = body.email.trim().to_owned();
+    if !body.domain.is_empty() && !valid_hostname(&body.domain) {
+        return Err(bad("enter a domain like app.example.com"));
+    }
+    if !["letsencrypt", "custom", "local"].contains(&body.provider.as_str()) {
+        return Err(bad("choose a certificate provider"));
+    }
+    if body.https && state.settings.tls.is_none() {
+        return Err(bad("HTTPS needs Dokplaypi started with --proxy"));
+    }
+    if body.https && body.provider == "letsencrypt" {
+        if !crate::acme::is_public(&body.domain) {
+            return Err(bad(
+                "Let's Encrypt needs a public domain, not a .local name",
+            ));
+        }
+        let at = body.email.find('@');
+        if body.email.len() > 254
+            || at.is_none_or(|at| at == 0 || !body.email[at + 1..].contains('.'))
+            || body.email.contains(char::is_whitespace)
+        {
+            return Err(bad(
+                "enter the email Let's Encrypt should send expiry notices to",
+            ));
+        }
+    }
+    {
+        let _change = exclusive(&state)?;
+        let mut store = state.settings.store.lock().await;
+        if store
+            .state
+            .services
+            .values()
+            .any(|service| !body.domain.is_empty() && service.domain == body.domain)
+        {
+            return Err(conflict("a service already uses this domain"));
+        }
+        store
+            .update(|saved| saved.server_domain = body)
+            .map_err(not_saved)?;
+    }
+    refresh_hosts(&state.settings).await;
+    if let Some(authority) = &state.settings.tls {
+        authority.wake.notify_one();
+    }
+    ok()
+}
+
+pub async fn certificates(State(state): State<DashboardState>) -> Reply {
+    let store = state.settings.store.lock().await;
+    let list: Vec<_> = store.state.certificates.values().cloned().collect();
+    Ok(Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewCertificate {
+    name: String,
+    certificate: String,
+    private_key: String,
+}
+
+pub async fn add_certificate(
+    State(state): State<DashboardState>,
+    Json(body): Json<NewCertificate>,
+) -> Reply {
+    let authority = state
+        .settings
+        .tls
+        .as_ref()
+        .ok_or_else(|| bad("certificates need Dokplaypi started with --proxy"))?;
+    let name = body.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 48 || name.contains(char::is_control) {
+        return Err(bad("certificate names use 1–48 printable characters"));
+    }
+    if body.certificate.len() > 64 * 1024 || body.private_key.len() > 16 * 1024 {
+        return Err(bad("the certificate or key is too large"));
+    }
+    let certified = crate::tls::certified(&body.certificate, &body.private_key).map_err(bad)?;
+    let id = crate::auth::random::<9>()?;
+    let base = authority.directory.join("custom");
+    crate::auth::private_write(&base.join(format!("{id}.key")), body.private_key.as_bytes())
+        .map_err(not_saved)?;
+    crate::auth::private_write(&base.join(format!("{id}.pem")), body.certificate.as_bytes())
+        .map_err(not_saved)?;
+    let info = crate::store::CertificateInfo {
+        id: id.clone(),
+        name,
+        created: crate::store::now(),
+    };
+    let _change = exclusive(&state)?;
+    state
+        .settings
+        .store
+        .lock()
+        .await
+        .update(|saved| {
+            saved.certificates.insert(id.clone(), info);
+        })
+        .map_err(not_saved)?;
+    if let Ok(mut list) = authority.custom.write() {
+        list.push((id.clone(), certified));
+    }
+    Ok(Json(json!({ "id": id })))
+}
+
+pub async fn delete_certificate(
+    State(state): State<DashboardState>,
+    Path(id): Path<String>,
+) -> Reply {
+    let authority = state
+        .settings
+        .tls
+        .as_ref()
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "certificate not found"))?;
+    let _change = exclusive(&state)?;
+    let mut store = state.settings.store.lock().await;
+    if !store.state.certificates.contains_key(&id) {
+        return Err(fail(StatusCode::NOT_FOUND, "certificate not found"));
+    }
+    store
+        .update(|saved| {
+            saved.certificates.remove(&id);
+        })
+        .map_err(not_saved)?;
+    let base = authority.directory.join("custom");
+    let _ = std::fs::remove_file(base.join(format!("{id}.pem")));
+    let _ = std::fs::remove_file(base.join(format!("{id}.key")));
+    if let Ok(mut list) = authority.custom.write() {
+        list.retain(|(existing, _)| existing != &id);
+    }
+    ok()
 }

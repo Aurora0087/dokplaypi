@@ -10,6 +10,7 @@ import { ServerClock } from "@/components/server-clock"
 import { Schedules } from "@/components/schedules"
 import { Profile } from "@/components/profile"
 import { Home } from "@/components/home"
+import { Certificates } from "@/components/certificates"
 import { setBusySignal } from "@/lib/busy"
 import { LoginForm } from "@/components/login-form"
 import { confirm } from "@/components/confirm"
@@ -132,7 +133,7 @@ function Workspace({
           if (ok) await run("logout", "POST").then(sessionChanged)
         }}
       />
-      <SidebarInset className="min-w-0 font-sans">
+      <SidebarInset className="workspace min-w-0 font-sans">
         <header className="sticky top-0 z-30 flex min-h-14 items-center gap-3 border-b bg-background/85 px-4 backdrop-blur-md sm:px-6">
           <Tip label="Toggle sidebar">
             <SidebarTrigger />
@@ -233,6 +234,8 @@ function Workspace({
             <Schedules data={data} />
           ) : view === "profile" ? (
             <Profile email={email} changed={sessionChanged} />
+          ) : view === "certificates" ? (
+            <Certificates />
           ) : view === "sessions" ? (
             <Sessions email={email} signedOut={sessionChanged} />
           ) : view === "settings" ? (

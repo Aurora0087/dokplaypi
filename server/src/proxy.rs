@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
 };
@@ -44,18 +44,48 @@ pub async fn serve(listener: TcpListener, settings: Arc<Settings>, dashboard: So
         tokio::spawn(async move {
             let _ = tokio::time::timeout(
                 Duration::from_secs(4 * 3600),
-                forward(client, peer, settings, dashboard),
+                forward(client, peer, settings, dashboard, "http"),
             )
             .await;
         });
     }
 }
 
-async fn forward(
-    mut client: TcpStream,
+/// HTTPS on port 443 with certificates from the local CA.
+pub async fn serve_tls(
+    listener: TcpListener,
+    settings: Arc<Settings>,
+    dashboard: SocketAddr,
+    acceptor: tokio_rustls::TlsAcceptor,
+) {
+    loop {
+        let Ok((client, peer)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let settings = Arc::clone(&settings);
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(client)).await
+            else {
+                return;
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4 * 3600),
+                forward(stream, peer, settings, dashboard, "https"),
+            )
+            .await;
+        });
+    }
+}
+
+async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
     peer: SocketAddr,
     settings: Arc<Settings>,
     dashboard: SocketAddr,
+    proto: &str,
 ) -> std::io::Result<()> {
     let mut head = Vec::with_capacity(2048);
     let mut buffer = [0u8; 2048];
@@ -79,11 +109,57 @@ async fn forward(
         .skip(1)
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("host").then(|| value.trim().to_owned())
+            name.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_owned())
         })
         .unwrap_or_default()
         .to_ascii_lowercase();
     let host = host.split(':').next().unwrap_or_default().to_owned();
+    let path = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    if proto == "http" {
+        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+            && let Some(authority) = &settings.tls
+        {
+            let answer = authority
+                .challenges
+                .lock()
+                .ok()
+                .and_then(|map| map.get(token).cloned());
+            return match answer {
+                Some(key) => {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{key}",
+                        key.len()
+                    );
+                    client.write_all(response.as_bytes()).await
+                }
+                None => reply(&mut client, "404 Not Found").await,
+            };
+        }
+        // Public names with a certificate always use HTTPS.
+        if crate::acme::is_public(&host)
+            && settings.tls.as_ref().is_some_and(|authority| {
+                authority
+                    .acme
+                    .read()
+                    .is_ok_and(|map| map.contains_key(&host))
+                    || authority.custom.read().is_ok_and(|list| {
+                        list.iter().any(|(_, key)| crate::tls::covers(key, &host))
+                    })
+            })
+        {
+            let location = format!("https://{host}{path}");
+            let response = format!(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return client.write_all(response.as_bytes()).await;
+        }
+    }
 
     let target = match resolve(&host, &settings).await {
         Some(Target::Dashboard) => dashboard,
@@ -98,7 +174,7 @@ async fn forward(
     let mut out = Vec::with_capacity(head.len() + 64);
     out.extend_from_slice(text[..first].as_bytes());
     out.extend_from_slice(format!("\r\nX-Forwarded-For: {}", peer.ip()).as_bytes());
-    out.extend_from_slice(b"\r\nX-Forwarded-Proto: http");
+    out.extend_from_slice(format!("\r\nX-Forwarded-Proto: {proto}").as_bytes());
     for line in text[first..].split("\r\n").filter(|line| !line.is_empty()) {
         let name = line.split(':').next().unwrap_or_default().trim();
         if !name.eq_ignore_ascii_case("x-forwarded-for")
@@ -128,6 +204,9 @@ async fn resolve(host: &str, settings: &Settings) -> Option<Target> {
         return Some(Target::Dashboard);
     }
     let store = settings.store.lock().await;
+    if !store.state.server_domain.domain.is_empty() && host == store.state.server_domain.domain {
+        return Some(Target::Dashboard);
+    }
     let service = store
         .state
         .services
@@ -136,7 +215,7 @@ async fn resolve(host: &str, settings: &Settings) -> Option<Target> {
     (service.lan_web && service.port != 0).then_some(Target::Port(service.port))
 }
 
-async fn reply(client: &mut TcpStream, status: &str) -> std::io::Result<()> {
+async fn reply<S: AsyncWrite + Unpin>(client: &mut S, status: &str) -> std::io::Result<()> {
     let body = format!("{status}\n");
     client
         .write_all(
@@ -165,10 +244,15 @@ pub async fn publish(settings: Arc<Settings>, ip: std::net::IpAddr) {
                     .map(service_domain),
             );
         }
-        running.retain(|name, child| {
-            wanted.contains(name) && matches!(child.try_wait(), Ok(None))
-        });
-        for name in wanted {
+        if let Some(authority) = &settings.tls
+            && let Ok(mut names) = authority.names.write()
+        {
+            names.clear();
+            names.extend(wanted.iter().cloned());
+            names.insert(format!("{}.local", stats::hostname().to_ascii_lowercase()));
+        }
+        running.retain(|name, child| wanted.contains(name) && matches!(child.try_wait(), Ok(None)));
+        for name in wanted.into_iter().filter(|name| name.ends_with(".local")) {
             if running.contains_key(&name) {
                 continue;
             }

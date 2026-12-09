@@ -352,6 +352,7 @@ pub async fn prepare(service: &Service) -> Result<String, String> {
     let generated;
     let input = match service.build {
         Build::Image => return pull(tag).await,
+        Build::Nixpacks | Build::Railpack => return prepare_buildpack(service).await,
         Build::Static => {
             generated = format!(
                 "FROM nginx:stable-alpine\nADD {} /usr/share/nginx/html/\n",
@@ -368,6 +369,115 @@ pub async fn prepare(service: &Service) -> Result<String, String> {
         &service.repository
     });
     execute(1800, &args, true, input, false).await
+}
+
+struct SourceDirectory(std::path::PathBuf);
+
+impl Drop for SourceDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn run_build_tool(program: &str, args: &[&str], seconds: u64) -> Result<String, String> {
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.parent()
+                .map(|parent| parent.join("tools").join(program))
+        })
+        .filter(|path| path.is_file());
+    let executable = bundled
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(program));
+    let mut command = Command::new(executable);
+    if program == "railpack" && std::env::var_os("BUILDKIT_HOST").is_none() {
+        command.env("BUILDKIT_HOST", "docker-container://dokplaypi-buildkit");
+    }
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("{program} could not start: {err}. Install {program} on the Pi."))?;
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (status, output, errors) = timeout(Duration::from_secs(seconds), async {
+        tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
+    })
+    .await
+    .map_err(|_| format!("{program} timed out"))?
+    .map_err(|err| format!("{program}: {err}"))?;
+    let mut combined = output;
+    combined.extend_from_slice(&errors);
+    let excess = combined.len().saturating_sub(OUTPUT_LIMIT);
+    combined.drain(..excess);
+    let text = String::from_utf8_lossy(&combined);
+    if !status.success() {
+        return Err(format!("{program} failed ({status}): {text}"));
+    }
+    Ok(text.into_owned())
+}
+
+async fn prepare_buildpack(service: &Service) -> Result<String, String> {
+    let (repository, fragment) = service
+        .repository
+        .split_once('#')
+        .unwrap_or((&service.repository, ""));
+    let (branch, folder) = fragment.split_once(':').unwrap_or((fragment, ""));
+    let directory = std::env::temp_dir().join(format!(
+        "dokplaypi-build-{}",
+        crate::auth::random::<12>().map_err(|_| "cannot allocate build directory")?
+    ));
+    std::fs::create_dir(&directory)
+        .map_err(|err| format!("cannot create build directory: {err}"))?;
+    let directory = SourceDirectory(directory);
+    let path = directory.0.to_str().ok_or("invalid temporary directory")?;
+    let mut git_args = vec!["clone", "--depth", "1", "--no-tags"];
+    if !branch.is_empty() {
+        git_args.extend(["--branch", branch]);
+    }
+    git_args.extend(["--", repository, path]);
+    let mut output = run_build_tool("git", &git_args, 300).await?;
+    let root = std::fs::canonicalize(&directory.0).map_err(|err| err.to_string())?;
+    let source = std::fs::canonicalize(root.join(folder))
+        .map_err(|err| format!("build folder is unavailable: {err}"))?;
+    if !source.starts_with(&root) || !source.is_dir() {
+        return Err("build folder must be inside the repository".into());
+    }
+    let source = source.to_str().ok_or("invalid build folder")?;
+    let program = if service.build == Build::Nixpacks {
+        "nixpacks"
+    } else {
+        "railpack"
+    };
+    let managed_builder =
+        service.build == Build::Railpack && std::env::var_os("BUILDKIT_HOST").is_none();
+    if managed_builder {
+        docker(900, &["pull", "moby/buildkit:latest"], false).await?;
+        docker(
+            60,
+            &[
+                "run",
+                "-d",
+                "--rm",
+                "--privileged",
+                "--name",
+                "dokplaypi-buildkit",
+                "moby/buildkit:latest",
+            ],
+            false,
+        )
+        .await?;
+    }
+    let result = run_build_tool(program, &["build", source, "--name", &service.image], 1800).await;
+    if managed_builder {
+        docker(60, &["rm", "-f", "dokplaypi-buildkit"], false).await?;
+    }
+    output.push_str(&result?);
+    Ok(output)
 }
 
 /// Container ids and names that are safe to place in a command or API path.
@@ -605,10 +715,19 @@ async fn run(
     }
     if service.internal && service.template.as_deref() != Some("readymedia") {
         let network = project_network(&service.project);
-        if docker(20, &["network", "inspect", &network], false).await.is_err() {
+        if docker(20, &["network", "inspect", &network], false)
+            .await
+            .is_err()
+        {
             docker(
                 20,
-                &["network", "create", "--label", "io.dokplaypi.managed=1", &network],
+                &[
+                    "network",
+                    "create",
+                    "--label",
+                    "io.dokplaypi.managed=1",
+                    &network,
+                ],
                 true,
             )
             .await?;
@@ -728,10 +847,14 @@ pub fn project_network(project: &str) -> String {
         .take(24)
         .collect();
     // FNV-1a keeps names distinct when two projects share a slug.
-    let hash = project
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    format!("dokplaypi-net-{}-{:08x}", slug.trim_matches('-'), hash as u32)
+    let hash = project.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
+    format!(
+        "dokplaypi-net-{}-{:08x}",
+        slug.trim_matches('-'),
+        hash as u32
+    )
 }
 
 pub async fn remove_network(network: &str) {

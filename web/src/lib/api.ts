@@ -7,12 +7,15 @@ export interface Template {
   port: number
 }
 
-export type BuildType = "image" | "dockerfile" | "static"
+export type BuildType =
+  "image" | "dockerfile" | "static" | "nixpacks" | "railpack"
 
 export const buildTypes: { value: BuildType; label: string }[] = [
   { value: "image", label: "Docker image" },
   { value: "dockerfile", label: "Dockerfile" },
   { value: "static", label: "Static site" },
+  { value: "nixpacks", label: "Nixpacks" },
+  { value: "railpack", label: "Railpack" },
 ]
 
 export interface DockerContainer {
@@ -98,6 +101,8 @@ export interface Dashboard {
   lanHost: string | null
   /** e.g. ".pizero.local" when the port-80 name proxy runs. */
   domainSuffix: string | null
+  /** Port 443 serves every app name with the Pi's local CA. */
+  https: boolean
   recentDeployments: {
     service: string
     started: number

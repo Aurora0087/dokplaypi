@@ -11,6 +11,7 @@ import {
 } from "@remixicon/react"
 import { Tip } from "@/components/tip"
 import { Whitelabel } from "@/components/whitelabel"
+import { LocalCertificate, ServerDomain } from "@/components/server-domain"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -204,6 +205,8 @@ export function ServerSettings({
         </dl>
       </Section>
 
+      <ServerDomain />
+      {data.https && <LocalCertificate />}
       <Whitelabel busy={busy} run={run} />
     </>
   )

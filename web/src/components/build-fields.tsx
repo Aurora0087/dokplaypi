@@ -49,11 +49,14 @@ export function BuildFields({
             name="repository"
             placeholder="https://github.com/user/repo.git#main"
             defaultValue={config?.repository}
-            required={build === "static"}
+            required={build !== "dockerfile"}
           />
           <FieldDescription>
             Public repositories only. Add #branch or #branch:folder to pick what
-            is used.
+            is used.{" "}
+            {build === "railpack" &&
+              "Railpack starts a temporary BuildKit container during the build."}
+            {build === "nixpacks" && "Nixpacks must be installed on the Pi."}
           </FieldDescription>
         </Field>
       )}

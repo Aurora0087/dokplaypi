@@ -289,16 +289,22 @@ function Domains({
             value={domain}
             disabled={!lanWeb}
             placeholder={generated ?? ""}
-            pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?\.local"
-            title="One word ending in .local, like files.local"
+            pattern="[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?\.[a-z0-9\-]+"
+            title="A name like files.local or app.example.com"
             onChange={(event) => setDomain(event.target.value.toLowerCase())}
           />
           <FieldDescription>
-            Must end in .local, like files.local. Leave blank for {generated}.
+            Use a .local name like files.local, or a real domain like
+            app.example.com (point its DNS at this Pi). Leave blank for{" "}
+            {generated}.
             {lanWeb && name && (
               <>
                 {" "}
-                Opens at <code>http://{name}</code>.
+                Opens at{" "}
+                <code>
+                  {data.https ? "https" : "http"}://{name}
+                </code>
+                .
               </>
             )}
           </FieldDescription>
@@ -576,7 +582,7 @@ export function ServiceView({
     template !== "readymedia" &&
     !database
       ? data.domainSuffix
-        ? `http://${service.domain || `${service.id}${data.domainSuffix}`}${path}`
+        ? `${data.https ? "https" : "http"}://${service.domain || `${service.id}${data.domainSuffix}`}${path}`
         : `http://${data.lanHost}:${service.lanPort}${path}`
       : null
 

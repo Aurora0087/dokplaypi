@@ -12,6 +12,18 @@ A single-node deployment dashboard for the Raspberry Pi Zero 2 W. A Rust REST se
 
 The dashboard follows Dokploy's model at a scale that fits 512 MB of RAM. **Projects** group services. A service is either an **Application** (any prebuilt `linux/arm64` image) or one of the templates above. Each service page has settings, environment variables, named volumes (applications only), deployment history, logs, and container metrics. **Redeploy** pulls the image and replaces the container, restoring the previous one if the new one cannot start. Applications also support a **Dockerfile** build (pasted, or from a public Git repository) and a **Static site** build; builds run on the Pi, so keep them small. Services can be tagged and filtered. Each running container offers a terminal, the **Docker** page manages every container, and **Profile** changes your email and password. Nixpacks, private repositories, a reverse proxy with domains, and multiple users are not included.
 
+## Install on a Raspberry Pi (one line)
+
+Flash **Raspberry Pi OS Lite (64-bit)** with Wi-Fi and SSH enabled, SSH in, and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Aurora0087/dokplaypi/main/install.sh | sudo bash
+```
+
+Or from a clone: `git clone https://github.com/Aurora0087/dokplaypi && sudo dokplaypi/install.sh`
+
+The installer installs Docker and Avahi, downloads the latest release, creates a `dokplaypi` systemd service that starts on boot, and asks for the administrator email and password. Then open **http://&lt;hostname&gt;.local**. Run it again to update; `sudo bash install.sh --uninstall` removes it (`--uninstall --purge` also deletes data and Dokplaypi containers). Forgot the password? `~/dokplaypi/dokplaypi reset-password --data ~/dokplaypi/data`.
+
 ## Build on your workstation
 
 Use Rust via rustup, a Node release supported by Vite 8, npm, and make. The Pi build is a static ARM64 Linux binary.
@@ -99,3 +111,10 @@ New deployments publish their web ports on the Pi LAN address when configured an
 Sign in to get a session cookie, then send it with protected requests. Send `X-Dokplaypi: 1` with every non-GET request.
 
 Template and app icons come from [Dashboard Icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0).
+
+
+## Nixpacks and Railpack builds
+
+Choose Nixpacks or Railpack for a public HTTPS Git repository. Use `#branch` or `#branch:folder` to select source. Install the corresponding ARM64 executable in `~/dokplaypi/tools/` or on the service PATH. Railpack starts a temporary privileged BuildKit container for each build. Set `BUILDKIT_HOST` in the Dokplaypi service environment to use an existing BuildKit daemon instead. Build tools run on the Pi and can use significant RAM and disk space. Deployment logs contain build output and installation errors.
+
+See the [Nixpacks CLI](https://nixpacks.com/docs/cli) and [Railpack CLI](https://railpack.com/reference/cli) for supported options and setup.

@@ -48,6 +48,8 @@ struct Runtime {
 
 pub struct Auth {
     directory: PathBuf,
+    /// HMAC-SHA256 key that signs session JWTs; lives in jwt.key (mode 600).
+    key: ring::hmac::Key,
     runtime: Mutex<Runtime>,
 }
 
@@ -65,7 +67,19 @@ impl Auth {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        let path = directory.join("jwt.key");
+        let secret = match fs::read(&path) {
+            Ok(bytes) if bytes.len() == 32 => bytes,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {
+                let mut bytes = vec![0u8; 32];
+                getrandom::fill(&mut bytes).map_err(|_| "randomness unavailable")?;
+                private_write(&path, &bytes)?;
+                bytes
+            }
+        };
         Ok(Self {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret),
             directory,
             runtime: Mutex::new(Runtime {
                 account,
@@ -101,7 +115,45 @@ pub fn random<const N: usize>() -> Result<String, ApiError> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn token(headers: &HeaderMap) -> Option<&str> {
+const JWT_HEADER: &str = r#"{"alg":"HS256","typ":"JWT"}"#;
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    jti: String,
+    iat: u64,
+    exp: u64,
+}
+
+fn sign_jwt(key: &ring::hmac::Key, claims: &Claims) -> String {
+    let body = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(JWT_HEADER),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap_or_default())
+    );
+    let tag = ring::hmac::sign(key, body.as_bytes());
+    format!("{body}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
+}
+
+/// Verifies signature (constant time), the fixed HS256 header and expiry.
+fn verify_jwt(key: &ring::hmac::Key, jwt: &str) -> Option<Claims> {
+    let (body, signature) = jwt.rsplit_once('.')?;
+    let (head, payload) = body.split_once('.')?;
+    // Only our exact header is accepted, so "alg":"none" or RS/HS confusion can't apply.
+    if URL_SAFE_NO_PAD.decode(head).ok()? != JWT_HEADER.as_bytes() {
+        return None;
+    }
+    ring::hmac::verify(
+        key,
+        body.as_bytes(),
+        &URL_SAFE_NO_PAD.decode(signature).ok()?,
+    )
+    .ok()?;
+    let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    (claims.exp > crate::store::now()).then_some(claims)
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::COOKIE)?
         .to_str()
@@ -110,9 +162,16 @@ fn token(headers: &HeaderMap) -> Option<&str> {
         .find_map(|cookie| cookie.trim().strip_prefix("dokplaypi_session="))
 }
 
-fn valid(runtime: &Runtime, headers: &HeaderMap) -> bool {
-    token(headers)
-        .and_then(|value| runtime.sessions.get(value))
+/// The session id (jti) of a correctly signed, unexpired token.
+fn token_in(auth: &Auth, headers: &HeaderMap) -> Option<String> {
+    verify_jwt(&auth.key, cookie(headers)?).map(|claims| claims.jti)
+}
+
+/// A JWT alone isn't enough: its jti must still be live, so sign-out,
+/// revocation and password changes take effect immediately.
+fn valid(auth: &Auth, runtime: &Runtime, headers: &HeaderMap) -> bool {
+    token_in(auth, headers)
+        .and_then(|jti| runtime.sessions.get(&jti))
         .is_some_and(|session| session.expires > Instant::now())
 }
 
@@ -121,10 +180,8 @@ pub async fn require_session(
     request: Request,
     next: Next,
 ) -> Response {
-    if !valid(
-        &*state.settings.auth.runtime.lock().await,
-        request.headers(),
-    ) {
+    let auth = &state.settings.auth;
+    if !valid(auth, &*auth.runtime.lock().await, request.headers()) {
         return fail(StatusCode::UNAUTHORIZED, "sign in to continue").into_response();
     }
     next.run(request).await
@@ -132,7 +189,7 @@ pub async fn require_session(
 
 pub async fn status(State(state): State<DashboardState>, headers: HeaderMap) -> Json<Value> {
     let runtime = state.settings.auth.runtime.lock().await;
-    let authenticated = valid(&runtime, &headers);
+    let authenticated = valid(&state.settings.auth, &runtime, &headers);
     Json(json!({
         "authenticated": authenticated,
         "needsSetup": runtime.account.is_none(),
@@ -183,7 +240,7 @@ pub async fn list_sessions(State(state): State<DashboardState>, headers: HeaderM
     let mut runtime = state.settings.auth.runtime.lock().await;
     let now = Instant::now();
     runtime.sessions.retain(|_, session| session.expires > now);
-    let own = token(&headers).map(str::to_owned);
+    let own = token_in(&state.settings.auth, &headers);
     let wall = crate::store::now();
     let mut list: Vec<Value> = runtime
         .sessions
@@ -317,7 +374,21 @@ pub async fn sign_in(
     {
         runtime.sessions.remove(&oldest);
     }
-    let token = random::<32>()?;
+    let token = random::<24>()?;
+    let issued = crate::store::now();
+    let jwt = sign_jwt(
+        &auth.key,
+        &Claims {
+            sub: runtime
+                .account
+                .as_ref()
+                .map(|a| a.email.clone())
+                .unwrap_or_default(),
+            jti: token.clone(),
+            iat: issued,
+            exp: issued + SESSION_TTL.as_secs(),
+        },
+    );
     let session = Session {
         id: random::<9>()?,
         expires: Instant::now() + SESSION_TTL,
@@ -329,7 +400,11 @@ pub async fn sign_in(
     Ok((
         [(
             header::SET_COOKIE,
-            format!("dokplaypi_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"),
+            format!(
+                "dokplaypi_session={jwt}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
+                SESSION_TTL.as_secs(),
+                if secure(&headers) { "; Secure" } else { "" }
+            ),
         )],
         Json(json!({"ok": true})),
     )
@@ -422,14 +497,14 @@ pub async fn update_profile(
     runtime.account = Some(account);
     if changed {
         // Sign out every other browser.
-        let own = token(&headers).map(str::to_owned);
+        let own = token_in(&state.settings.auth, &headers);
         runtime.sessions.retain(|key, _| Some(key) == own.as_ref());
     }
     Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn sign_out(State(state): State<DashboardState>, headers: HeaderMap) -> Response {
-    if let Some(token) = token(&headers) {
+    if let Some(token) = token_in(&state.settings.auth, &headers) {
         state
             .settings
             .auth
@@ -437,7 +512,7 @@ pub async fn sign_out(State(state): State<DashboardState>, headers: HeaderMap) -
             .lock()
             .await
             .sessions
-            .remove(token);
+            .remove(&token);
     }
     (
         [(
@@ -447,6 +522,48 @@ pub async fn sign_out(State(state): State<DashboardState>, headers: HeaderMap) -
         Json(json!({"ok": true})),
     )
         .into_response()
+}
+
+/// Mark the cookie Secure when the browser reached us over HTTPS.
+fn secure(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .is_some_and(|value| value.as_bytes() == b"https")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn jwt_round_trip_and_tamper() {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[7; 32]);
+        let other = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[8; 32]);
+        let now = crate::store::now();
+        let claims = Claims {
+            sub: "a@b".into(),
+            jti: "x".into(),
+            iat: now,
+            exp: now + 60,
+        };
+        let jwt = sign_jwt(&key, &claims);
+        assert_eq!(verify_jwt(&key, &jwt).unwrap().jti, "x");
+        assert!(verify_jwt(&other, &jwt).is_none());
+        let expired = sign_jwt(
+            &key,
+            &Claims {
+                exp: now - 1,
+                ..claims
+            },
+        );
+        assert!(verify_jwt(&key, &expired).is_none());
+        let parts: Vec<&str> = jwt.split('.').collect();
+        let none = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#),
+            parts[1]
+        );
+        assert!(verify_jwt(&key, &none).is_none());
+    }
 }
 
 /// The proxy connects from the Pi's own LAN address; trust its forwarded header only then.
@@ -485,6 +602,15 @@ pub async fn watch_account(auth: std::sync::Arc<crate::Settings>) {
     }
 }
 
+fn read_line(prompt: &str) -> io::Result<String> {
+    use std::io::BufRead;
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 fn read_secret(prompt: &str) -> io::Result<String> {
     use std::io::BufRead;
     eprint!("{prompt}");
@@ -510,10 +636,30 @@ fn read_secret(prompt: &str) -> io::Result<String> {
 /// `dokplaypi reset-password [--data DIR]`, run over SSH on the Pi.
 pub fn reset_password(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = directory.join("account.json");
-    let mut account: Account = serde_json::from_slice(
-        &fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
-    )?;
-    eprintln!("Resetting the password for {}", account.email);
+    let mut account: Account = match fs::read(&path) {
+        Ok(bytes) => {
+            let account: Account = serde_json::from_slice(&bytes)?;
+            eprintln!("Resetting the password for {}", account.email);
+            account
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("No administrator yet. Creating one.");
+            let email = read_line("Email: ")?.trim().to_ascii_lowercase();
+            if email.len() > 254
+                || email.contains(char::is_whitespace)
+                || !email
+                    .split_once('@')
+                    .is_some_and(|(name, domain)| !name.is_empty() && !domain.is_empty())
+            {
+                return Err("enter a valid email".into());
+            }
+            Account {
+                email,
+                hash: String::new(),
+            }
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display()).into()),
+    };
     let password = read_secret("New password: ")?;
     if !(12..=256).contains(&password.len()) {
         return Err("password must be 12 to 256 characters".into());
@@ -523,6 +669,6 @@ pub fn reset_password(directory: &Path) -> Result<(), Box<dyn std::error::Error>
     }
     account.hash = hash_password(&password).ok_or("could not hash password")?;
     private_write(&path, &serde_json::to_vec(&account)?)?;
-    eprintln!("Password changed. Every signed-in browser will be signed out within a few seconds.");
+    eprintln!("Saved. Every signed-in browser will be signed out within a few seconds.");
     Ok(())
 }
